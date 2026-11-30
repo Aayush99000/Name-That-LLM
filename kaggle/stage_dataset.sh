@@ -19,15 +19,29 @@ KUSER=$($PY -c "import json, os; print(json.load(open(os.path.expanduser('~/.kag
 rm -rf "$DS" "$KN"
 mkdir -p "$DS/code" "$DS/wheels" "$KN"
 
-cp "$REPO"/baseline.py "$REPO"/ensemble.py "$REPO"/train_transformer.py "$DS/code/"
+cp "$REPO"/baseline.py "$REPO"/ensemble.py "$REPO"/grouping.py "$REPO"/train_transformer.py "$DS/code/"
 cp "$BLEND" "$DS/blend.json"
 
 for run in "$@"; do
     name=$(basename "$run")
-    ls "$run"/fold*/model.safetensors >/dev/null   # fails loudly if the run has no saved models
+    ls "$run"/fold*/*model.safetensors >/dev/null   # fails loudly if the run has no saved models
     mkdir "$DS/$name"
     cp "$run/classes.json" "$run/config.json" "$DS/$name/"
     cp -r "$run"/fold* "$DS/$name/"
+    if [ -f "$run/fold0/adapter_config.json" ]; then
+        # LoRA run: folds hold adapters only, so ship the base weights (offline on Kaggle).
+        base_id=$($PY -c "import json, sys; print(json.load(open(sys.argv[1]))['model'])" "$run/config.json")
+        # Read the HF cache directly (snapshot_download refuses snapshots lacking README etc.).
+        snap=$(ls -d /scratch/$USER/hf_cache/hub/models--${base_id//\//--}/snapshots/*/ | head -1)
+        ls "$snap"/*.safetensors >/dev/null
+        dest="$DS/base/$(basename "$base_id")"
+        if [ ! -d "$dest" ]; then
+            mkdir -p "$dest"
+            # Hard links (same filesystem as the HF cache): no copy time or extra space.
+            cp -lL "$snap"/*.json "$snap"/*.safetensors "$dest/"
+            cp -lL "$snap"/*.txt "$dest/" 2>/dev/null || true
+        fi
+    fi
 done
 
 # Every transformer component named in blend.json must have been staged.
@@ -47,6 +61,8 @@ for pyver in 3.11 3.12; do
     $PY -m pip download -q -d "$DS/wheels" --only-binary=:all: --platform manylinux2014_x86_64 \
         --implementation cp --python-version "$pyver" transformers==5.24.1
 done
+# peft (pure Python) for LoRA runs, if the image lacks it.
+$PY -m pip download -q -d "$DS/wheels" --no-deps peft==$($PY -c "import peft; print(peft.__version__)")
 
 cat > "$DS/dataset-metadata.json" <<EOF
 {"title": "name-that-llm-models", "id": "$KUSER/name-that-llm-models",

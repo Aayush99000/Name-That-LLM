@@ -61,11 +61,32 @@ def load_tokenizer(path):
     return tok
 
 
-def predict_with_fold_models(run_dir, texts, max_len):
+def load_fold_model(fold_dir, dtype, base_model=None):
+    """A fold's classifier: a full checkpoint, or LoRA adapters on a base model.
+
+    Adapter folds (train_transformer.py --lora) only hold the adapters and the
+    classification head; the base weights come from `base_model` (a local dir,
+    needed offline on Kaggle) or else the base path recorded at training time.
+    """
+    from transformers import AutoModelForSequenceClassification
+
+    fold_dir = Path(fold_dir)
+    adapter_cfg = fold_dir / "adapter_config.json"
+    if not adapter_cfg.exists():
+        return AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype)
+    from peft import PeftModel
+
+    base = base_model or json.loads(adapter_cfg.read_text())["base_model_name_or_path"]
+    n_classes = len(json.loads((fold_dir.parent / "classes.json").read_text()))
+    model = AutoModelForSequenceClassification.from_pretrained(base, num_labels=n_classes, dtype=dtype)
+    return PeftModel.from_pretrained(model, fold_dir).merge_and_unload()
+
+
+def predict_with_fold_models(run_dir, texts, max_len, base_model=None):
     """Average softmax over saved fold models; imports torch only when needed."""
     import torch
     from torch.utils.data import DataLoader
-    from transformers import AutoModelForSequenceClassification, DataCollatorWithPadding
+    from transformers import DataCollatorWithPadding
 
     from train_transformer import TextDS, predict
 
@@ -77,8 +98,8 @@ def predict_with_fold_models(run_dir, texts, max_len):
     for fold_dir in sorted(Path(run_dir).glob("fold*")):
         tok = load_tokenizer(fold_dir)
         # Fold weights are saved in fp16; CPU needs fp32 to run them.
-        dtype = torch.float32 if device.type == "cpu" else "auto"
-        model = AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype).to(device)
+        dtype = torch.float32 if device.type == "cpu" else amp
+        model = load_fold_model(fold_dir, dtype, base_model).to(device)
         if model.config.pad_token_id is None:
             model.config.pad_token_id = tok.pad_token_id
         dl = DataLoader(TextDS(texts, None, tok, max_len), batch_size=32,

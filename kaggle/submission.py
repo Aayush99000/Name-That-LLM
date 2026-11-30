@@ -1,15 +1,18 @@
 # %% [markdown]
-# # Name That LLM: TF-IDF + DeBERTa blend (offline inference)
+# # Name That LLM: TF-IDF + DeBERTa + Qwen3 LoRA blend (offline inference)
 #
 # Needs two inputs attached:
 # * the `name-that-llm` competition data;
 # * the `name-that-llm-models` dataset made by `kaggle/stage_dataset.sh`. It holds
 #   `blend.json` (components and weights), `code/` (baseline.py, ensemble.py,
-#   train_transformer.py), one folder per transformer run with `fold*/` models, and
-#   `wheels/` (a pinned transformers, used only if Kaggle's copy is older than v5).
+#   grouping.py, train_transformer.py), one folder per transformer run with `fold*/` models
+#   (full checkpoints, or LoRA adapters + head), `base/` (base weights for LoRA runs), and
+#   `wheels/` (pinned transformers and peft, installed only if Kaggle's copies are missing or old).
 #
 # The TF-IDF model is refit on the full train set here; transformer folds are only
 # run for inference. Weights were chosen on prompt-grouped out-of-fold predictions.
+# Optional prompt grouping (grouping.py) is off by default: it helped on train OOF
+# but lowered the public score; set "group_assign": true in blend.json to enable.
 
 # %%
 import importlib.metadata
@@ -51,6 +54,15 @@ if int(tf_version.split(".")[0]) < 5:
                     "--find-links", str(wheels), "transformers==5.24.1"], check=True)
     print("installed transformers", importlib.metadata.version("transformers"))
 
+# LoRA folds need peft; install the bundled wheel only if the image lacks it.
+try:
+    print("peft", importlib.metadata.version("peft"))
+except importlib.metadata.PackageNotFoundError:
+    wheels = find_one("peft-*.whl").parent
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-index", "--no-deps",
+                    "--find-links", str(wheels), "peft"], check=True)
+    print("installed peft", importlib.metadata.version("peft"))
+
 # %%
 import numpy as np
 import pandas as pd
@@ -58,6 +70,7 @@ import pandas as pd
 sys.path.insert(0, str(find_one("ensemble.py").parent))
 import baseline as B  # noqa: E402
 import ensemble as E  # noqa: E402
+import grouping as G  # noqa: E402
 
 cfg = json.loads((MODELS / "blend.json").read_text())
 print("blend:", dict(zip(cfg["runs"], cfg["weights"])), "| OOF balanced accuracy", cfg.get("oof_bal_acc"))
@@ -81,18 +94,37 @@ for name in cfg["runs"]:
     if name == "tfidf":
         continue
     run = find_one(f"{name}/classes.json").parent
-    if not any(run.glob("fold*/config.json")):
+    if not any(run.glob("fold*/config.json")) and not any(run.glob("fold*/adapter_config.json")):
         raise FileNotFoundError(f"{run}: no fold*/ models")
     if json.loads((run / "classes.json").read_text()) != list(classes):
         raise ValueError(f"{name}: class order differs from train")
-    max_len = json.loads((run / "config.json").read_text()).get("max_len", 512)
+    run_cfg = json.loads((run / "config.json").read_text())
+    max_len = run_cfg.get("max_len", 512)
+    base = None
+    if run_cfg.get("lora"):  # adapters only: load the base weights shipped in base/
+        base = find_one(f"base/{run_cfg['model'].split('/')[-1]}/config.json").parent
+        print(f"  {name}: LoRA folds on {base}")
     t0 = time.time()
-    probs[name] = E.predict_with_fold_models(run, test.text, max_len)
+    probs[name] = E.predict_with_fold_models(run, test.text, max_len, base_model=base)
     print(f"{name} done ({time.time() - t0:.0f}s)")
 
 # %%
 blended = E.blend([probs[n] for n in cfg["runs"]], np.array(cfg["weights"]))
-sub = pd.DataFrame({"id": test.id, "model": classes[blended.argmax(1)]})
+pred = blended.argmax(1)
+
+# Prompt grouping: cluster test passages back into prompts, then use each model
+# at most once per prompt (see grouping.py: +13 points on train OOF, but -1.8 on the LB).
+if cfg.get("group_assign", False):  # hurt on the public LB (0.396 -> 0.378)
+    t0 = time.time()
+    groups = G.cluster_prompts(test.text)
+    p = np.exp(blended - blended.max(1, keepdims=True))
+    pred = G.assign_within_groups(p / p.sum(1, keepdims=True), groups)
+    sizes = np.bincount(groups)
+    print(f"grouping: {len(sizes)} groups, sizes {sizes.min()}-{sizes.max()} "
+          f"(median {int(np.median(sizes))}), {(pred != blended.argmax(1)).mean():.1%} of "
+          f"predictions changed ({time.time() - t0:.0f}s)")
+
+sub = pd.DataFrame({"id": test.id, "model": classes[pred]})
 E.validate_submission(sub, test, classes)
 sub.to_parquet(OUT / "submission.parquet", index=False)
 print(f"wrote {OUT / 'submission.parquet'} ({len(sub)} rows)")

@@ -6,7 +6,7 @@ probabilities can be ensembled with the TF-IDF models.
 Examples:
     python train_transformer.py --model microsoft/deberta-v3-base
     python train_transformer.py --model microsoft/deberta-v3-large --lr 1e-5 --bs 8 --grad_accum 2
-    python train_transformer.py --model Qwen/Qwen3-0.6B --lr 3e-5 --lora      # decoder + LoRA
+    python train_transformer.py --model Qwen/Qwen3-4B-Base --lora --lr 1e-4 --head_lr 1e-4 --epochs 2 --bs 8
     python train_transformer.py --smoke                                         # tiny CPU/GPU check
 
 Outputs (in --out_root/<run_name>/): oof.npy, test_probs.npy, metrics.json,
@@ -53,6 +53,8 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--lora", action="store_true", help="LoRA adapters (for decoder LLMs)")
     ap.add_argument("--lora_r", type=int, default=16)
+    ap.add_argument("--lora_alpha", type=int, default=None, help="default 2 * lora_r")
+    ap.add_argument("--lora_dropout", type=float, default=0.05)
     ap.add_argument("--grad_ckpt", action="store_true")
     ap.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto",
                     help="autocast dtype; auto = bf16 if supported else fp16")
@@ -86,21 +88,27 @@ class TextDS(Dataset):
         return item
 
 
-def load_model(args, n_classes, tok):
+def load_model(args, n_classes, tok, amp_dtype=None):
     # transformers v5 loads in the checkpoint's dtype by default; DeBERTa-v3
     # ships fp16 weights, and AdamW on fp16 params goes NaN after one step.
     # Keep fp32 master weights and let autocast handle bf16/fp16 compute.
+    # With LoRA the frozen base can stay in half precision (a 4-8B decoder in
+    # fp32 would not fit); only the adapters and head are trained, in fp32.
+    base_dtype = (amp_dtype or torch.float32) if args.lora else torch.float32
     model = AutoModelForSequenceClassification.from_pretrained(
-        args.model, num_labels=n_classes, dtype=torch.float32)
+        args.model, num_labels=n_classes, dtype=base_dtype)
     if model.config.pad_token_id is None:
         model.config.pad_token_id = tok.pad_token_id
     if args.grad_ckpt:
-        model.gradient_checkpointing_enable()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if args.lora:
         from peft import LoraConfig, TaskType, get_peft_model
-        cfg = LoraConfig(task_type=TaskType.SEQ_CLS, r=args.lora_r, lora_alpha=2 * args.lora_r,
-                         lora_dropout=0.05, target_modules="all-linear")
+        cfg = LoraConfig(task_type=TaskType.SEQ_CLS, r=args.lora_r, lora_alpha=args.lora_alpha or 2 * args.lora_r,
+                         lora_dropout=args.lora_dropout, target_modules="all-linear")
         model = get_peft_model(model, cfg)
+        for p in model.parameters():
+            if p.requires_grad:
+                p.data = p.data.float()
         model.print_trainable_parameters()
     return model
 
@@ -139,7 +147,7 @@ def predict(model, loader, device, amp_dtype):
 
 def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device, amp_dtype, out_dir):
     seed_everything(args.seed + fold)
-    model = load_model(args, n_classes, tok).to(device)
+    model = load_model(args, n_classes, tok, amp_dtype).to(device)
 
     tr_ds = TextDS(tr_df.text, tr_df.label.to_numpy(), tok, args.max_len)
     va_ds = TextDS(va_df.text, va_df.label.to_numpy(), tok, args.max_len)
@@ -191,6 +199,7 @@ def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device,
     te_probs = predict(model, te_dl, device, amp_dtype)
     if args.save_models:
         # fp16 halves the upload size for Kaggle; inference runs under autocast anyway.
+        # A LoRA model saves only its adapters and head; the base comes from args.model.
         model.to(torch.float16).save_pretrained(out_dir / f"fold{fold}")
         tok.save_pretrained(out_dir / f"fold{fold}")
     del model, opt

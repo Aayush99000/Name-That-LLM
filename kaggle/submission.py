@@ -6,8 +6,8 @@
 # * the `name-that-llm-models` dataset made by `kaggle/stage_dataset.sh`. It holds
 #   `blend.json` (components and weights), `code/` (baseline.py, ensemble.py,
 #   grouping.py, train_transformer.py), one folder per transformer run with `fold*/` models
-#   (full checkpoints, or LoRA adapters + head), `base/` (base weights for LoRA runs), and
-#   `wheels/` (pinned transformers and peft, installed only if Kaggle's copies are missing or old).
+#   (full checkpoints, or LoRA adapters + head, merged without peft), `base/` (base weights
+#   for LoRA runs), and `wheels/` (a pinned transformers, used only if Kaggle's copy is older than v5).
 #
 # The TF-IDF model is refit on the full train set here; transformer folds are only
 # run for inference. Weights were chosen on prompt-grouped out-of-fold predictions.
@@ -54,15 +54,6 @@ if int(tf_version.split(".")[0]) < 5:
                     "--find-links", str(wheels), "transformers==5.24.1"], check=True)
     print("installed transformers", importlib.metadata.version("transformers"))
 
-# LoRA folds need peft; install the bundled wheel only if the image lacks it.
-try:
-    print("peft", importlib.metadata.version("peft"))
-except importlib.metadata.PackageNotFoundError:
-    wheels = find_one("peft-*.whl").parent
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-index", "--no-deps",
-                    "--find-links", str(wheels), "peft"], check=True)
-    print("installed peft", importlib.metadata.version("peft"))
-
 # %%
 import numpy as np
 import pandas as pd
@@ -81,6 +72,13 @@ classes = np.array(sorted(train.model.unique()))
 print(f"train {len(train)}  test {len(test)}  classes {len(classes)}")
 
 # %%
+def lora_base(run_cfg):
+    """LoRA folds hold adapters only: their base weights ship in base/<model name>/."""
+    if not run_cfg.get("lora"):
+        return None
+    return find_one(f"base/{run_cfg['model'].split('/')[-1]}/config.json").parent
+
+
 probs = {}
 t0 = time.time()
 Xtr, Xte = B.build_features("char+word", train.text, test.text)
@@ -100,13 +98,44 @@ for name in cfg["runs"]:
         raise ValueError(f"{name}: class order differs from train")
     run_cfg = json.loads((run / "config.json").read_text())
     max_len = run_cfg.get("max_len", 512)
-    base = None
-    if run_cfg.get("lora"):  # adapters only: load the base weights shipped in base/
-        base = find_one(f"base/{run_cfg['model'].split('/')[-1]}/config.json").parent
+    base = lora_base(run_cfg)
+    if base:
         print(f"  {name}: LoRA folds on {base}")
     t0 = time.time()
     probs[name] = E.predict_with_fold_models(run, test.text, max_len, base_model=base)
     print(f"{name} done ({time.time() - t0:.0f}s)")
+
+# %%
+# Self-check, only in the interactive run (test.csv has 3 rows there): re-score each
+# LoRA run's fold 0 on its held-out training passages with this GPU and dtype (T4s
+# run fp16; training used bf16) and compare with the training score.
+if len(test) < 100:
+    import tempfile
+
+    from sklearn.metrics import balanced_accuracy_score
+    from sklearn.model_selection import GroupKFold
+
+    y = train.model.map({c: i for i, c in enumerate(classes)}).to_numpy()
+    _, va = next(GroupKFold(n_splits=5).split(train, y, train.prompt_id))
+    for name in cfg["runs"]:
+        if name == "tfidf":
+            continue
+        run = find_one(f"{name}/classes.json").parent
+        run_cfg = json.loads((run / "config.json").read_text())
+        if not run_cfg.get("lora"):
+            continue
+        with tempfile.TemporaryDirectory() as tmp:  # a run dir holding only fold0
+            for f in ("classes.json", "config.json", "fold0"):
+                os.symlink(run / f, Path(tmp) / f)
+            t0 = time.time()
+            p = E.predict_with_fold_models(tmp, train.text.iloc[va], run_cfg.get("max_len", 512),
+                                           base_model=lora_base(run_cfg))
+            secs = time.time() - t0
+        ref = None
+        if (run / "metrics.json").exists():
+            ref = json.loads((run / "metrics.json").read_text())["history"]["0"][-1]["val_bal_acc"]
+        print(f"self-check {name} fold0: bal_acc {balanced_accuracy_score(y[va], p.argmax(1)):.4f} "
+              f"(training {ref}), nan {bool(np.isnan(p).any())}, {len(va)} passages in {secs:.0f}s")
 
 # %%
 blended = E.blend([probs[n] for n in cfg["runs"]], np.array(cfg["weights"]))

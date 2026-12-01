@@ -26,7 +26,7 @@ for run in "$@"; do
     name=$(basename "$run")
     ls "$run"/fold*/*model.safetensors >/dev/null   # fails loudly if the run has no saved models
     mkdir "$DS/$name"
-    cp "$run/classes.json" "$run/config.json" "$DS/$name/"
+    cp "$run/classes.json" "$run/config.json" "$run/metrics.json" "$DS/$name/"
     cp -r "$run"/fold* "$DS/$name/"
     if [ -f "$run/fold0/adapter_config.json" ]; then
         # LoRA run: folds hold adapters only, so ship the base weights (offline on Kaggle).
@@ -61,8 +61,6 @@ for pyver in 3.11 3.12; do
     $PY -m pip download -q -d "$DS/wheels" --only-binary=:all: --platform manylinux2014_x86_64 \
         --implementation cp --python-version "$pyver" transformers==5.24.1
 done
-# peft (pure Python) for LoRA runs, if the image lacks it.
-$PY -m pip download -q -d "$DS/wheels" --no-deps peft==$($PY -c "import peft; print(peft.__version__)")
 
 cat > "$DS/dataset-metadata.json" <<EOF
 {"title": "name-that-llm-models", "id": "$KUSER/name-that-llm-models",

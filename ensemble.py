@@ -61,7 +61,49 @@ def load_tokenizer(path):
     return tok
 
 
-def load_fold_model(fold_dir, dtype, base_model=None):
+def merge_lora(model, fold_dir):
+    """Fold LoRA adapters and the trained head into `model` in place, without peft.
+
+    Kaggle's image pairs peft 0.21 with a torchao that peft rejects at load time,
+    so the merge is done by hand: W += (alpha / r) * B @ A for every adapted
+    Linear, and the saved head (modules_to_save) replaces the fresh one.
+    """
+    import torch
+    from safetensors.torch import load_file
+
+    fold_dir = Path(fold_dir)
+    cfg = json.loads((fold_dir / "adapter_config.json").read_text())
+    unsupported = [k for k in ("use_dora", "use_rslora", "fan_in_fan_out", "alpha_pattern", "rank_pattern")
+                   if cfg.get(k)]
+    if unsupported:
+        raise NotImplementedError(f"{fold_dir}: manual LoRA merge does not handle {unsupported}")
+    scale = cfg["lora_alpha"] / cfg["r"]
+    state = load_file(fold_dir / "adapter_model.safetensors")
+    params = dict(model.named_parameters())
+    prefix = "base_model.model."
+    merged = replaced = 0
+    with torch.no_grad():
+        for key, value in state.items():
+            if ".lora_B." in key:
+                continue
+            if ".lora_A." in key:
+                weight = params[key[len(prefix):].replace(".lora_A.weight", ".weight")]
+                b = state[key.replace(".lora_A.", ".lora_B.")]
+                delta = b.to(weight.device, torch.float32) @ value.to(weight.device, torch.float32)
+                weight.add_((scale * delta).to(weight.dtype))
+                merged += 1
+            else:  # head saved via modules_to_save, e.g. score.weight
+                target = params[key[len(prefix):]]
+                if target.shape != value.shape:
+                    raise ValueError(f"{key}: shape {tuple(value.shape)} vs model {tuple(target.shape)}")
+                target.copy_(value.to(target.dtype))
+                replaced += 1
+    if merged == 0 or replaced == 0:
+        raise ValueError(f"{fold_dir}: merged {merged} LoRA pairs and {replaced} head tensors")
+    return model
+
+
+def load_fold_model(fold_dir, dtype, base_model=None, device="cpu"):
     """A fold's classifier: a full checkpoint, or LoRA adapters on a base model.
 
     Adapter folds (train_transformer.py --lora) only hold the adapters and the
@@ -73,13 +115,11 @@ def load_fold_model(fold_dir, dtype, base_model=None):
     fold_dir = Path(fold_dir)
     adapter_cfg = fold_dir / "adapter_config.json"
     if not adapter_cfg.exists():
-        return AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype)
-    from peft import PeftModel
-
+        return AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype).to(device)
     base = base_model or json.loads(adapter_cfg.read_text())["base_model_name_or_path"]
     n_classes = len(json.loads((fold_dir.parent / "classes.json").read_text()))
     model = AutoModelForSequenceClassification.from_pretrained(base, num_labels=n_classes, dtype=dtype)
-    return PeftModel.from_pretrained(model, fold_dir).merge_and_unload()
+    return merge_lora(model.to(device), fold_dir)  # merge on the GPU: much faster than CPU
 
 
 def predict_with_fold_models(run_dir, texts, max_len, base_model=None):
@@ -99,7 +139,7 @@ def predict_with_fold_models(run_dir, texts, max_len, base_model=None):
         tok = load_tokenizer(fold_dir)
         # Fold weights are saved in fp16; CPU needs fp32 to run them.
         dtype = torch.float32 if device.type == "cpu" else amp
-        model = load_fold_model(fold_dir, dtype, base_model).to(device)
+        model = load_fold_model(fold_dir, dtype, base_model, device)
         if model.config.pad_token_id is None:
             model.config.pad_token_id = tok.pad_token_id
         dl = DataLoader(TextDS(texts, None, tok, max_len), batch_size=32,

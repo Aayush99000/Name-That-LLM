@@ -61,72 +61,105 @@ def load_tokenizer(path):
     return tok
 
 
-def merge_lora(model, fold_dir):
-    """Fold LoRA adapters and the trained head into `model` in place, without peft.
+class LoraSwap:
+    """Per-fold LoRA adapters on one frozen base model, without peft.
 
     Kaggle's image pairs peft 0.21 with a torchao that peft rejects at load time,
-    so the merge is done by hand: W += (alpha / r) * B @ A for every adapted
-    Linear, and the saved head (modules_to_save) replaces the fresh one.
+    so adapters are applied by hand. They stay unmerged, as forward hooks adding
+    (alpha / r) * B @ A @ x to each adapted Linear (as peft computes it), so the
+    base weights are never modified and are loaded once for all folds; `load`
+    swaps in a fold's adapters and its trained head (modules_to_save).
     """
+
+    PREFIX = "base_model.model."
+
+    def __init__(self, model):
+        self.model = model
+        self.modules = dict(model.named_modules())
+        self.params = dict(model.named_parameters())
+        self.handles = []
+
+    def clear(self):
+        for h in self.handles:
+            h.remove()
+        self.handles = []
+
+    @staticmethod
+    def _hook(a, b):
+        def hook(module, inputs, output):
+            x = inputs[0]
+            return output + ((x.to(a.dtype) @ a.T) @ b.T).to(output.dtype)
+        return hook
+
+    def load(self, fold_dir):
+        import torch
+        from safetensors.torch import load_file
+
+        self.clear()
+        fold_dir = Path(fold_dir)
+        cfg = json.loads((fold_dir / "adapter_config.json").read_text())
+        unsupported = [k for k in ("use_dora", "use_rslora", "fan_in_fan_out", "alpha_pattern",
+                                   "rank_pattern", "lora_bias") if cfg.get(k)]
+        if unsupported:
+            raise NotImplementedError(f"{fold_dir}: manual LoRA does not handle {unsupported}")
+        scale = cfg["lora_alpha"] / cfg["r"]
+        state = load_file(fold_dir / "adapter_model.safetensors")
+        adapted = replaced = 0
+        with torch.no_grad():
+            for key, value in state.items():
+                name = key[len(self.PREFIX):]
+                if ".lora_B." in key:
+                    continue
+                if ".lora_A." in key:
+                    module = self.modules[name.replace(".lora_A.weight", "")]
+                    w = module.weight
+                    a = value.to(w.device, w.dtype)
+                    b = (scale * state[key.replace(".lora_A.", ".lora_B.")].float()).to(w.device, w.dtype)
+                    self.handles.append(module.register_forward_hook(self._hook(a, b)))
+                    adapted += 1
+                else:  # head saved via modules_to_save, e.g. score.weight
+                    target = self.params[name]
+                    if target.shape != value.shape:
+                        raise ValueError(f"{key}: shape {tuple(value.shape)} vs model {tuple(target.shape)}")
+                    target.copy_(value.to(target.dtype))
+                    replaced += 1
+        if adapted == 0 or replaced == 0:
+            raise ValueError(f"{fold_dir}: applied {adapted} LoRA pairs and {replaced} head tensors")
+        return self.model
+
+
+def load_base_model(base, n_classes, dtype, device):
+    """The frozen base for LoRA folds, on one GPU, or split across all of them
+    when it does not fit on one (Qwen3-8B in fp16 is ~16.4GB vs a T4's 15GB)."""
     import torch
-    from safetensors.torch import load_file
-
-    fold_dir = Path(fold_dir)
-    cfg = json.loads((fold_dir / "adapter_config.json").read_text())
-    unsupported = [k for k in ("use_dora", "use_rslora", "fan_in_fan_out", "alpha_pattern", "rank_pattern")
-                   if cfg.get(k)]
-    if unsupported:
-        raise NotImplementedError(f"{fold_dir}: manual LoRA merge does not handle {unsupported}")
-    scale = cfg["lora_alpha"] / cfg["r"]
-    state = load_file(fold_dir / "adapter_model.safetensors")
-    params = dict(model.named_parameters())
-    prefix = "base_model.model."
-    merged = replaced = 0
-    with torch.no_grad():
-        for key, value in state.items():
-            if ".lora_B." in key:
-                continue
-            if ".lora_A." in key:
-                weight = params[key[len(prefix):].replace(".lora_A.weight", ".weight")]
-                b = state[key.replace(".lora_A.", ".lora_B.")]
-                delta = b.to(weight.device, torch.float32) @ value.to(weight.device, torch.float32)
-                weight.add_((scale * delta).to(weight.dtype))
-                merged += 1
-            else:  # head saved via modules_to_save, e.g. score.weight
-                target = params[key[len(prefix):]]
-                if target.shape != value.shape:
-                    raise ValueError(f"{key}: shape {tuple(value.shape)} vs model {tuple(target.shape)}")
-                target.copy_(value.to(target.dtype))
-                replaced += 1
-    if merged == 0 or replaced == 0:
-        raise ValueError(f"{fold_dir}: merged {merged} LoRA pairs and {replaced} head tensors")
-    return model
-
-
-def load_fold_model(fold_dir, dtype, base_model=None, device="cpu"):
-    """A fold's classifier: a full checkpoint, or LoRA adapters on a base model.
-
-    Adapter folds (train_transformer.py --lora) only hold the adapters and the
-    classification head; the base weights come from `base_model` (a local dir,
-    needed offline on Kaggle) or else the base path recorded at training time.
-    """
     from transformers import AutoModelForSequenceClassification
 
-    fold_dir = Path(fold_dir)
-    adapter_cfg = fold_dir / "adapter_config.json"
-    if not adapter_cfg.exists():
-        return AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype).to(device)
-    base = base_model or json.loads(adapter_cfg.read_text())["base_model_name_or_path"]
-    n_classes = len(json.loads((fold_dir.parent / "classes.json").read_text()))
-    model = AutoModelForSequenceClassification.from_pretrained(base, num_labels=n_classes, dtype=dtype)
-    return merge_lora(model.to(device), fold_dir)  # merge on the GPU: much faster than CPU
+    kw = dict(num_labels=n_classes, dtype=dtype)
+    if device.type == "cuda" and torch.cuda.device_count() > 1:
+        index = Path(base) / "model.safetensors.index.json"
+        size = json.loads(index.read_text())["metadata"]["total_size"] if index.exists() else 0
+        free = torch.cuda.mem_get_info(0)[0]
+        if size > 0.75 * free:
+            n = torch.cuda.device_count()
+            print(f"  splitting {size / 1e9:.1f}GB base across {n} GPUs ({free / 1e9:.1f}GB free on GPU 0)")
+            return AutoModelForSequenceClassification.from_pretrained(base, device_map="auto", **kw)
+    return AutoModelForSequenceClassification.from_pretrained(base, **kw).to(device)
 
 
-def predict_with_fold_models(run_dir, texts, max_len, base_model=None):
-    """Average softmax over saved fold models; imports torch only when needed."""
+def predict_with_fold_models(run_dir, texts, max_len, base_model=None, check_texts=None):
+    """Average softmax over saved fold models; imports torch only when needed.
+
+    Folds are full checkpoints, or LoRA adapters + head (train_transformer.py --lora)
+    applied to one base model loaded once: `base_model` (a local dir, needed offline
+    on Kaggle) or else the base path recorded at training time. With `check_texts`,
+    also returns fold0's probabilities on them (a self-check on held-out passages).
+    """
+    import gc
+    import time
+
     import torch
     from torch.utils.data import DataLoader
-    from transformers import DataCollatorWithPadding
+    from transformers import AutoModelForSequenceClassification, DataCollatorWithPadding
 
     from train_transformer import TextDS, predict
 
@@ -134,22 +167,51 @@ def predict_with_fold_models(run_dir, texts, max_len, base_model=None):
     amp = None
     if device.type == "cuda":
         amp = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-    probs = []
-    for fold_dir in sorted(Path(run_dir).glob("fold*")):
-        tok = load_tokenizer(fold_dir)
-        # Fold weights are saved in fp16; CPU needs fp32 to run them.
-        dtype = torch.float32 if device.type == "cpu" else amp
-        model = load_fold_model(fold_dir, dtype, base_model, device)
+    dtype = torch.float32 if device.type == "cpu" else amp  # CPU needs fp32
+    fold_dirs = sorted(Path(run_dir).glob("fold*"))
+    lora = (fold_dirs[0] / "adapter_config.json").exists()
+    tok = load_tokenizer(fold_dirs[0])
+
+    def run(model, tok, texts):
         if model.config.pad_token_id is None:
             model.config.pad_token_id = tok.pad_token_id
         dl = DataLoader(TextDS(texts, None, tok, max_len), batch_size=32,
                         collate_fn=DataCollatorWithPadding(tok, pad_to_multiple_of=8))
-        probs.append(predict(model, dl, device, amp))
-        print(f"  predicted with {fold_dir.name}")
-        del model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-    return np.mean(probs, axis=0)
+        return predict(model, dl, device, amp)
+
+    swap = None
+    if lora:
+        t0 = time.time()
+        base = base_model or json.loads((fold_dirs[0] / "adapter_config.json").read_text())["base_model_name_or_path"]
+        n_classes = len(json.loads((Path(run_dir) / "classes.json").read_text()))
+        swap = LoraSwap(load_base_model(base, n_classes, dtype, device))
+        print(f"  loaded base {Path(str(base)).name} once ({time.time() - t0:.0f}s)")
+
+    probs, check = [], None
+    for fold_dir in fold_dirs:
+        t0 = time.time()
+        if lora:
+            model = swap.load(fold_dir)
+        else:
+            tok = load_tokenizer(fold_dir)
+            model = AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype).to(device)
+        t1 = time.time()
+        probs.append(run(model, tok, texts))
+        if check_texts is not None and fold_dir.name == "fold0":
+            check = run(model, tok, check_texts)
+        print(f"  predicted with {fold_dir.name} (load {t1 - t0:.0f}s, predict {time.time() - t1:.0f}s)")
+        if not lora:
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+    if swap is not None:
+        swap.clear()
+        del swap, model
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    mean = np.mean(probs, axis=0)
+    return (mean, check) if check_texts is not None else mean
 
 
 def run_component(run_dir, classes, test):

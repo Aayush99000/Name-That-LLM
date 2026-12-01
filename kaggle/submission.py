@@ -6,7 +6,8 @@
 # * the `name-that-llm-models` dataset made by `kaggle/stage_dataset.sh`. It holds
 #   `blend.json` (components and weights), `code/` (baseline.py, ensemble.py,
 #   grouping.py, train_transformer.py), one folder per transformer run with `fold*/` models
-#   (full checkpoints, or LoRA adapters + head, merged without peft), `base/` (base weights
+#   (full checkpoints, or LoRA adapters + head, applied without peft to a base
+#   loaded once per run; a base too big for one T4 is split across both), `base/` (base weights
 #   for LoRA runs), and `wheels/` (a pinned transformers, used only if Kaggle's copy is older than v5).
 #
 # The TF-IDF model is refit on the full train set here; transformer folds are only
@@ -88,6 +89,19 @@ probs["tfidf"] = lr.predict_proba(Xte)
 print(f"tfidf done ({time.time() - t0:.0f}s)")
 
 # %%
+# Interactive run only (test.csv has 3 rows there): also score each LoRA run's fold 0
+# on its held-out training passages with this GPU and dtype (T4s run fp16; training
+# used bf16) and compare with the training score. Reuses the loaded base model.
+import torch
+from sklearn.metrics import balanced_accuracy_score
+from sklearn.model_selection import GroupKFold
+
+print("GPUs:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])
+self_check = len(test) < 100
+if self_check:
+    y = train.model.map({c: i for i, c in enumerate(classes)}).to_numpy()
+    _, va = next(GroupKFold(n_splits=5).split(train, y, train.prompt_id))
+
 for name in cfg["runs"]:
     if name == "tfidf":
         continue
@@ -102,40 +116,17 @@ for name in cfg["runs"]:
     if base:
         print(f"  {name}: LoRA folds on {base}")
     t0 = time.time()
-    probs[name] = E.predict_with_fold_models(run, test.text, max_len, base_model=base)
-    print(f"{name} done ({time.time() - t0:.0f}s)")
-
-# %%
-# Self-check, only in the interactive run (test.csv has 3 rows there): re-score each
-# LoRA run's fold 0 on its held-out training passages with this GPU and dtype (T4s
-# run fp16; training used bf16) and compare with the training score.
-if len(test) < 100:
-    import tempfile
-
-    from sklearn.metrics import balanced_accuracy_score
-    from sklearn.model_selection import GroupKFold
-
-    y = train.model.map({c: i for i, c in enumerate(classes)}).to_numpy()
-    _, va = next(GroupKFold(n_splits=5).split(train, y, train.prompt_id))
-    for name in cfg["runs"]:
-        if name == "tfidf":
-            continue
-        run = find_one(f"{name}/classes.json").parent
-        run_cfg = json.loads((run / "config.json").read_text())
-        if not run_cfg.get("lora"):
-            continue
-        with tempfile.TemporaryDirectory() as tmp:  # a run dir holding only fold0
-            for f in ("classes.json", "config.json", "fold0"):
-                os.symlink(run / f, Path(tmp) / f)
-            t0 = time.time()
-            p = E.predict_with_fold_models(tmp, train.text.iloc[va], run_cfg.get("max_len", 512),
-                                           base_model=lora_base(run_cfg))
-            secs = time.time() - t0
+    if self_check and base:
+        probs[name], p = E.predict_with_fold_models(run, test.text, max_len, base_model=base,
+                                                    check_texts=train.text.iloc[va])
         ref = None
         if (run / "metrics.json").exists():
             ref = json.loads((run / "metrics.json").read_text())["history"]["0"][-1]["val_bal_acc"]
         print(f"self-check {name} fold0: bal_acc {balanced_accuracy_score(y[va], p.argmax(1)):.4f} "
-              f"(training {ref}), nan {bool(np.isnan(p).any())}, {len(va)} passages in {secs:.0f}s")
+              f"(training {ref}), nan {bool(np.isnan(p).any())}, {len(va)} passages")
+    else:
+        probs[name] = E.predict_with_fold_models(run, test.text, max_len, base_model=base)
+    print(f"{name} done ({time.time() - t0:.0f}s)")
 
 # %%
 blended = E.blend([probs[n] for n in cfg["runs"]], np.array(cfg["weights"]))

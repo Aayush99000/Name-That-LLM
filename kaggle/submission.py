@@ -96,7 +96,12 @@ import torch
 from sklearn.metrics import balanced_accuracy_score
 from sklearn.model_selection import GroupKFold
 
-print("GPUs:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])
+import shutil
+import tempfile
+
+print("GPUs:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
+      f"| RAM {os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES') / 1e9:.0f}GB"
+      f" | {shutil.disk_usage(tempfile.gettempdir()).free / 1e9:.0f}GB free in {tempfile.gettempdir()}")
 self_check = len(test) < 100
 if self_check:
     y = train.model.map({c: i for i, c in enumerate(classes)}).to_numpy()
@@ -112,20 +117,21 @@ for name in cfg["runs"]:
         raise ValueError(f"{name}: class order differs from train")
     run_cfg = json.loads((run / "config.json").read_text())
     max_len = run_cfg.get("max_len", 512)
+    pooling = run_cfg.get("pooling", "last")
     base = lora_base(run_cfg)
     if base:
         print(f"  {name}: LoRA folds on {base}")
     t0 = time.time()
     if self_check and base:
         probs[name], p = E.predict_with_fold_models(run, test.text, max_len, base_model=base,
-                                                    check_texts=train.text.iloc[va])
+                                                    check_texts=train.text.iloc[va], pooling=pooling)
         ref = None
         if (run / "metrics.json").exists():
             ref = json.loads((run / "metrics.json").read_text())["history"]["0"][-1]["val_bal_acc"]
         print(f"self-check {name} fold0: bal_acc {balanced_accuracy_score(y[va], p.argmax(1)):.4f} "
               f"(training {ref}), nan {bool(np.isnan(p).any())}, {len(va)} passages")
     else:
-        probs[name] = E.predict_with_fold_models(run, test.text, max_len, base_model=base)
+        probs[name] = E.predict_with_fold_models(run, test.text, max_len, base_model=base, pooling=pooling)
     print(f"{name} done ({time.time() - t0:.0f}s)")
 
 # %%

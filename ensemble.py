@@ -128,6 +128,94 @@ class LoraSwap:
         return self.model
 
 
+def _chunked(paths, work, label, chunk=64 << 20, workers=16, min_mb_s=10):
+    """Run work(path, offset, chunk) over every `chunk`-sized piece of `paths` on
+    `workers` threads. Returns False (after printing why) if the first ~1GB moves
+    slower than `min_mb_s`, so a slow disk costs at most that first pass."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    paths = [Path(p) for p in paths]
+    jobs = [(p, off) for p in paths for off in range(0, p.stat().st_size, chunk)]
+    if not jobs:
+        return True
+    t0, done = time.time(), 0
+    with ThreadPoolExecutor(workers) as ex:
+        futures = [ex.submit(work, p, off, chunk) for p, off in jobs]
+        for i, f in enumerate(as_completed(futures), 1):
+            done += f.result()
+            rate = done / 1e6 / max(time.time() - t0, 1e-9)
+            if i == workers and i < len(futures) and rate < min_mb_s:
+                for g in futures:
+                    g.cancel()
+                print(f"  {label} skipped: {rate:.1f} MB/s on the first {done / 1e9:.1f}GB")
+                return False
+    dt = time.time() - t0
+    print(f"  {label} {done / 1e9:.1f}GB in {dt:.0f}s ({done / 1e6 / max(dt, 1e-9):.0f} MB/s)")
+    return True
+
+
+def _pread(path, offset, size):
+    import os
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.pread(fd, size, offset)
+    finally:
+        os.close(fd)
+
+
+def prefetch(paths):
+    """Read weight files in large parallel chunks so the model load that follows
+    hits the page cache.
+
+    safetensors loads through mmap, i.e. many small reads. On Kaggle's network-backed
+    /kaggle/input those ran at ~1 MB/s (Qwen3-8B took 3.9h to load), while large
+    parallel reads ran at ~850 MB/s.
+    """
+    _chunked(paths, lambda p, off, n: len(_pread(p, off, n)), "prefetched")
+
+
+def local_copy(src, tmp_root=None):
+    """Copy a weights folder to local disk with large parallel reads and return the
+    copy, or None when there is not enough free space or the source is slow.
+
+    Prefetching alone was not enough for Qwen3-8B on Kaggle: 16.4GB of page cache
+    plus the model being built did not fit in RAM, cached pages were dropped, and
+    the load fell back to slow small reads (42 min). Local-disk reads stay fast.
+    Set NTL_LOCAL_TMP to choose the directory (default: the system temp dir).
+    """
+    import os
+    import shutil
+    import tempfile
+
+    src = Path(src)
+    files = [f for f in src.iterdir() if f.is_file()]
+    size = sum(f.stat().st_size for f in files)
+    root = Path(tmp_root or os.environ.get("NTL_LOCAL_TMP") or tempfile.gettempdir())
+    free = shutil.disk_usage(root).free
+    if free < size + 2e9:
+        print(f"  local copy skipped: {free / 1e9:.1f}GB free in {root}, need {size / 1e9:.1f}GB")
+        return None
+    dst = Path(tempfile.mkdtemp(prefix=f"{src.name}-", dir=root))
+    for f in files:
+        with open(dst / f.name, "wb") as out:
+            out.truncate(f.stat().st_size)
+
+    def copy(path, offset, n):
+        data = _pread(path, offset, n)
+        fd = os.open(dst / path.name, os.O_WRONLY)
+        try:
+            os.pwrite(fd, data, offset)
+        finally:
+            os.close(fd)
+        return len(data)
+
+    if not _chunked(files, copy, f"copied to {root}:"):
+        shutil.rmtree(dst, ignore_errors=True)
+        return None
+    return dst
+
+
 def load_base_model(base, n_classes, dtype, device):
     """The frozen base for LoRA folds, on one GPU, or split across all of them
     when it does not fit on one (Qwen3-8B in fp16 is ~16.4GB vs a T4's 15GB)."""
@@ -146,22 +234,24 @@ def load_base_model(base, n_classes, dtype, device):
     return AutoModelForSequenceClassification.from_pretrained(base, **kw).to(device)
 
 
-def predict_with_fold_models(run_dir, texts, max_len, base_model=None, check_texts=None):
+def predict_with_fold_models(run_dir, texts, max_len, base_model=None, check_texts=None, pooling="last"):
     """Average softmax over saved fold models; imports torch only when needed.
 
     Folds are full checkpoints, or LoRA adapters + head (train_transformer.py --lora)
     applied to one base model loaded once: `base_model` (a local dir, needed offline
     on Kaggle) or else the base path recorded at training time. With `check_texts`,
     also returns fold0's probabilities on them (a self-check on held-out passages).
+    `pooling` must match training (config.json "pooling").
     """
     import gc
+    import shutil
     import time
 
     import torch
     from torch.utils.data import DataLoader
     from transformers import AutoModelForSequenceClassification, DataCollatorWithPadding
 
-    from train_transformer import TextDS, predict
+    from train_transformer import TextDS, enable_mean_pooling, predict
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp = None
@@ -180,11 +270,22 @@ def predict_with_fold_models(run_dir, texts, max_len, base_model=None, check_tex
         return predict(model, dl, device, amp)
 
     swap = None
+    if not lora:
+        prefetch([f for d in fold_dirs for f in d.glob("*.safetensors")])
     if lora:
-        t0 = time.time()
         base = base_model or json.loads((fold_dirs[0] / "adapter_config.json").read_text())["base_model_name_or_path"]
+        copy = None
+        if Path(str(base)).is_dir():
+            copy = local_copy(base)
+            if copy is None:
+                prefetch(sorted(Path(base).glob("*.safetensors")))
+        t0 = time.time()
         n_classes = len(json.loads((Path(run_dir) / "classes.json").read_text()))
-        swap = LoraSwap(load_base_model(base, n_classes, dtype, device))
+        swap = LoraSwap(load_base_model(copy or base, n_classes, dtype, device))
+        if pooling == "mean":
+            enable_mean_pooling(swap.model)
+        if copy is not None:
+            shutil.rmtree(copy, ignore_errors=True)  # weights now live on the GPU(s)
         print(f"  loaded base {Path(str(base)).name} once ({time.time() - t0:.0f}s)")
 
     probs, check = [], None
@@ -195,6 +296,8 @@ def predict_with_fold_models(run_dir, texts, max_len, base_model=None, check_tex
         else:
             tok = load_tokenizer(fold_dir)
             model = AutoModelForSequenceClassification.from_pretrained(fold_dir, dtype=dtype).to(device)
+            if pooling == "mean":
+                enable_mean_pooling(model)
         t1 = time.time()
         probs.append(run(model, tok, texts))
         if check_texts is not None and fold_dir.name == "fold0":
@@ -225,9 +328,10 @@ def run_component(run_dir, classes, test):
     oof = np.load(run_dir / "oof.npy")
 
     if any(run_dir.glob("fold*")):
-        max_len = json.loads((run_dir / "config.json").read_text()).get("max_len", 512)
+        run_cfg = json.loads((run_dir / "config.json").read_text())
         print(f"[{run_dir.name}] predicting test with saved fold models")
-        te = predict_with_fold_models(run_dir, test.text, max_len)
+        te = predict_with_fold_models(run_dir, test.text, run_cfg.get("max_len", 512),
+                                      pooling=run_cfg.get("pooling", "last"))
     elif (run_dir / "test_probs.npy").exists():
         te = np.load(run_dir / "test_probs.npy")
         if len(te) != len(test):

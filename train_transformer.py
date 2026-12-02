@@ -7,6 +7,7 @@ Examples:
     python train_transformer.py --model microsoft/deberta-v3-base
     python train_transformer.py --model microsoft/deberta-v3-large --lr 1e-5 --bs 8 --grad_accum 2
     python train_transformer.py --model Qwen/Qwen3-4B-Base --lora --lr 1e-4 --head_lr 1e-4 --epochs 2 --bs 8
+    python train_transformer.py --model Qwen/Qwen3-4B-Base --lora ... --pooling mean --crop_min 0.6
     python train_transformer.py --smoke                                         # tiny CPU/GPU check
 
 Outputs (in --out_root/<run_name>/): oof.npy, test_probs.npy, metrics.json,
@@ -56,6 +57,11 @@ def parse_args():
     ap.add_argument("--lora_alpha", type=int, default=None, help="default 2 * lora_r")
     ap.add_argument("--lora_dropout", type=float, default=0.05)
     ap.add_argument("--grad_ckpt", action="store_true")
+    ap.add_argument("--pooling", choices=["last", "mean"], default="last",
+                    help="decoder classifiers: last token (HF default) or mean over tokens (LLM2vec-style)")
+    ap.add_argument("--crop_min", type=float, default=1.0,
+                    help="train on random contiguous word spans keeping >= this fraction of words (1 = off)")
+    ap.add_argument("--crop_prob", type=float, default=0.5, help="share of training passages cropped per epoch")
     ap.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"], default="auto",
                     help="autocast dtype; auto = bf16 if supported else fp16")
     ap.add_argument("--save_models", action="store_true")
@@ -88,6 +94,62 @@ class TextDS(Dataset):
         return item
 
 
+class CropDS(Dataset):
+    """Training passages, each cropped with probability `crop_prob` to a random
+    contiguous span keeping U(crop_min, 1) of its words; re-tokenized per item.
+    More (if overlapping) samples per model from the same 150 passages."""
+
+    def __init__(self, texts, labels, tok, max_len, crop_min, crop_prob):
+        self.words = [t.split(" ") for t in texts]
+        self.labels, self.tok, self.max_len = labels, tok, max_len
+        self.crop_min, self.crop_prob = crop_min, crop_prob
+
+    def __len__(self):
+        return len(self.words)
+
+    def __getitem__(self, i):
+        words = self.words[i]
+        if random.random() < self.crop_prob:  # torch seeds `random` per DataLoader worker
+            keep = max(1, round(len(words) * random.uniform(self.crop_min, 1.0)))
+            start = random.randint(0, len(words) - keep)
+            words = words[start:start + keep]
+        item = dict(self.tok(" ".join(words), truncation=True, max_length=self.max_len))
+        item["labels"] = int(self.labels[i])
+        return item
+
+
+def enable_mean_pooling(model):
+    """Classify from the mean of all token states instead of the last token (LLM2vec-style).
+
+    Decoder *ForSequenceClassification models apply their linear `score` head to
+    every position, then keep the last non-pad one. A linear head commutes with
+    averaging, so replacing each position's logits by their attention-masked mean
+    makes that pick return score(mean hidden state). Done with hooks, so it works
+    unchanged under peft (head wrapped by modules_to_save) and at inference.
+    Returns the hook handles.
+    """
+    heads = [(n, m) for n, m in model.named_modules() if n.split(".")[-1] == "score"]
+    if not heads:
+        raise ValueError("mean pooling needs a decoder classifier with a `score` head")
+    _, head = min(heads, key=lambda nm: len(nm[0]))  # outermost (peft wrapper if present)
+    state = {}
+
+    def grab_mask(module, args, kwargs):
+        state["mask"] = kwargs.get("attention_mask")
+
+    def mean_logits(module, inputs, out):
+        if out.dim() != 3:  # only per-token logits (batch, seq, classes) get pooled
+            return out
+        mask = state.get("mask")
+        m = (torch.ones(out.shape[:2], device=out.device) if mask is None
+             else mask.to(out.device, torch.float32)).unsqueeze(-1)
+        mean = (out.float() * m).sum(1) / m.sum(1).clamp(min=1)
+        return mean.unsqueeze(1).expand_as(out).to(out.dtype)
+
+    return [model.register_forward_pre_hook(grab_mask, with_kwargs=True),
+            head.register_forward_hook(mean_logits)]
+
+
 def load_model(args, n_classes, tok, amp_dtype=None):
     # transformers v5 loads in the checkpoint's dtype by default; DeBERTa-v3
     # ships fp16 weights, and AdamW on fp16 params goes NaN after one step.
@@ -110,6 +172,8 @@ def load_model(args, n_classes, tok, amp_dtype=None):
             if p.requires_grad:
                 p.data = p.data.float()
         model.print_trainable_parameters()
+    if args.pooling == "mean":
+        enable_mean_pooling(model)
     return model
 
 
@@ -149,7 +213,10 @@ def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device,
     seed_everything(args.seed + fold)
     model = load_model(args, n_classes, tok, amp_dtype).to(device)
 
-    tr_ds = TextDS(tr_df.text, tr_df.label.to_numpy(), tok, args.max_len)
+    if args.crop_min < 1:
+        tr_ds = CropDS(tr_df.text, tr_df.label.to_numpy(), tok, args.max_len, args.crop_min, args.crop_prob)
+    else:
+        tr_ds = TextDS(tr_df.text, tr_df.label.to_numpy(), tok, args.max_len)
     va_ds = TextDS(va_df.text, va_df.label.to_numpy(), tok, args.max_len)
     te_ds = TextDS(te_df.text, None, tok, args.max_len)
     dl_kw = dict(collate_fn=collate, num_workers=args.num_workers, pin_memory=device.type == "cuda")

@@ -45,7 +45,8 @@ for fold0 in sorted(ds.glob("*/fold0/adapter_config.json")):
     with tempfile.TemporaryDirectory() as tmp:  # a run dir holding only fold0
         for f in ("classes.json", "config.json", "fold0"):
             os.symlink(run / f, Path(tmp) / f)
-        p = E.predict_with_fold_models(tmp, train.text.iloc[va], cfg.get("max_len", 512), base_model=base)
+        p = E.predict_with_fold_models(tmp, train.text.iloc[va], cfg.get("max_len", 512), base_model=base,
+                                       pooling=cfg.get("pooling", "last"))
     ref = np.load(f"/scratch/{os.environ['USER']}/name-that-llm/runs/{run.name}/oof.npy")[va]
     print(f"{run.name} fold0 val: bal_acc here {balanced_accuracy_score(y[va], p.argmax(1)):.4f} "
           f"vs training {balanced_accuracy_score(y[va], ref.argmax(1)):.4f}, "

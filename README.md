@@ -6,26 +6,41 @@ The solution blends three kinds of model:
 
 - a TF-IDF + logistic regression baseline;
 - fine-tuned DeBERTa-v3 classifiers;
-- Qwen3 base models fine-tuned with LoRA.
+- decoder LLMs (Qwen3, Mistral, Llama 3.1) fine-tuned with LoRA as classifiers.
 
 The models are combined by a weighted average of log-probabilities. Every model uses the same 5-fold CV, grouped by `prompt_id`, because test prompts never appear in train.
 
 ## Results
 
-| Blend | OOF bal. acc. | Hidden test |
+| Blend (weights in brackets) | OOF bal. acc. | Nested CV | Public LB |
+|---|---|---|---|
+| TF-IDF + DeBERTa-v3-large | 0.402 | | 0.396 |
+| TF-IDF + DeBERTa-v3-large + Qwen3-4B | 0.440 | | 0.433 |
+| TF-IDF + DeBERTa + Qwen3-4B + Qwen3-8B [0.4, 0.15, 0.15, 0.3] | 0.466 | 0.456 | 0.467 |
+| **… + Mistral-7B [0.45, 0.15, 0.1, 0.15, 0.15]** | 0.483 | 0.473 | **0.479** |
+| TF-IDF + DeBERTa + Qwen3-8B + Mistral-7B + Llama-3.1-8B [0.45, 0.15, 0.15, 0.1, 0.15] | 0.499 | 0.483 | 0.476 |
+
+OOF scores the blend with weights tuned on all of train, so it is optimistic. Nested CV tunes the weights on four prompt-grouped folds and scores the fifth. Differences under about 0.01 on the public LB are within noise: the Llama blend gained 0.01 in nested CV but not on the LB.
+
+Single models (OOF; LoRA models use r=16, lr 1e-4, batch 8, 3 epochs unless noted):
+
+| Model | OOF bal. acc. | OOF log-loss |
 |---|---|---|
-| TF-IDF + DeBERTa-v3-large | 0.402 | 0.396 |
-| TF-IDF + DeBERTa-v3-large + Qwen3-4B LoRA | 0.440 | **0.433** |
-| TF-IDF + DeBERTa-v3-large + Qwen3-4B + Qwen3-8B LoRA | 0.466 | not yet submitted |
+| TF-IDF (char + word, logistic regression) | 0.355 | 2.06 |
+| DeBERTa-v3-large | 0.329 | 1.81 |
+| Qwen3-4B LoRA | 0.403 | 1.77 |
+| Qwen3-8B LoRA | 0.422 | 1.77 |
+| Mistral-7B-v0.3 LoRA | 0.425 | 2.23 |
+| Mistral-7B-v0.3 LoRA, 2 epochs | 0.430 | 1.56 |
+| Llama-3.1-8B LoRA | **0.446** | 1.75 |
 
-Single models (OOF):
+Different model families make different mistakes: Mistral agrees with Qwen3-8B on only 47% of passages, which is why it helps the blend more than a second Qwen. The 2-epoch Mistral is better calibrated but blends no better than the 3-epoch one.
 
-| Model | OOF bal. acc. |
-|---|---|
-| TF-IDF | 0.355 |
-| DeBERTa-v3-large | 0.329 |
-| Qwen3-4B LoRA | 0.403 |
-| Qwen3-8B LoRA | 0.422 |
+Ideas that did not help:
+
+- **Prompt grouping** (`grouping.py`) clusters test passages back into prompts and uses each model label at most once per prompt. It raised OOF a lot but lowered the public LB (0.378), so it is off by default.
+- **Mean pooling and random crops** for Qwen3-4B (`--pooling mean`, `--crop_min`) lowered single-model OOF (0.369–0.383). Mean pooling added about 0.01 in nested CV as an extra blend member but nothing once Mistral was in.
+- **Probability features** (`logprob_features.py`): per-token log-probability, entropy and rank statistics from frozen Qwen3-4B/8B base models, plus a Binoculars-style cross-model ratio. They score 0.185 alone and add nothing to the blend; they do not separate a model from its smaller variant.
 
 Prompt grouping (`grouping.py`) clusters test passages back into prompts and uses each model label at most once per prompt. It raised OOF a lot but lowered the hidden-test score (0.378), so it is off by default.
 
@@ -36,7 +51,9 @@ Prompt grouping (`grouping.py`) clusters test passages back into prompts and use
 | `baseline.py` | TF-IDF features, grouped CV, data paths |
 | `train_transformer.py` | Fine-tunes a classifier with grouped CV, fully or with `--lora`. Writes OOF and test probabilities and, with `--save_models`, fold weights |
 | `ensemble.py` | Searches blend weights on OOF predictions, predicts with saved fold models, writes `submission.parquet` |
+| `merge_folds.py` | Merges single-fold runs (`--only_fold k`, one job per fold) into one run directory |
 | `grouping.py` | Optional prompt clustering and per-prompt label assignment |
+| `logprob_features.py` | Probability features from frozen base LMs (experiment; not in the blend) |
 | `kaggle/submission.py` | Source of the offline Kaggle notebook. `build_notebook.py` turns it into the `.ipynb` |
 | `kaggle/stage_dataset.sh`, `kaggle/pack_dataset.py` | Assemble and pre-zip the Kaggle models dataset: code, fold weights, LoRA base weights and `blend.json` |
 | `slurm/` | Batch jobs for training, notebook dry runs and Kaggle CLI uploads |
@@ -55,13 +72,27 @@ python ensemble.py --runs outputs/deberta-v3-large outputs/qwen3-8B-lora --save_
 
 On a Slurm cluster, wrap the training commands with `sbatch slurm/train_transformer.sbatch <args>`.
 
+7–8B models fit short GPU slots (about 30 minutes per fold on an A6000) when each fold is its own job. Add `--grad_ckpt` on 48GB cards, then merge the folds:
+
+```bash
+for k in 0 1 2 3 4; do
+  sbatch slurm/train_transformer.sbatch --model unsloth/Meta-Llama-3.1-8B --lora --lr 1e-4 --head_lr 1e-4 \
+      --epochs 3 --bs 8 --grad_ckpt --only_fold $k --save_models --run_name llama31-8B-lora-f$k
+done
+python merge_folds.py --out runs/llama31-8B-lora runs/llama31-8B-lora-f{0,1,2,3,4}
+```
+
+`unsloth/Meta-Llama-3.1-8B` is an ungated copy of `meta-llama/Llama-3.1-8B`; its safetensors have the same SHA-256 hashes. The Llama 3.1 Community License applies.
+
 ### Offline inference notebook
 
 The notebook runs with internet off, so everything ships in a private dataset:
 
 1. `bash kaggle/stage_dataset.sh blend.json RUN_DIR ...` stages the code, fold weights and LoRA base weights.
 2. `python kaggle/pack_dataset.py` zips them.
-3. Upload the dataset with `kaggle datasets version`, then push the notebook with `kaggle kernels push`. Use the T4 ×2 accelerator, which Qwen3-8B needs.
+3. Upload the dataset with `kaggle datasets version`, then push the notebook with `kaggle kernels push`. Use the T4 ×2 accelerator: 7–8B bases in fp16 do not fit one T4 and are split across both.
+
+Wait until `kaggle datasets files` lists the new files before pushing the notebook. Kaggle reports the dataset as ready while it is still unpacking a large new version, and a notebook started then mounts the old one.
 
 The notebook applies LoRA adapters without `peft`, because Kaggle's `peft` fails to import against its `torchao`. Each base model is loaded once and the adapters are swapped per fold. In the interactive run, the notebook re-scores fold 0 on its held-out passages as a self-check.
 

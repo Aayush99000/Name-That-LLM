@@ -103,6 +103,50 @@ def make_model(name):
     raise ValueError(name)
 
 
+EXPORT_PARAMS = ("analyzer", "ngram_range", "lowercase", "token_pattern")
+
+
+def export_tfidf(path, vecs, model):
+    """Save fitted TF-IDF vectorizers and a linear model as plain arrays (one .npz).
+
+    A pickle ties the file to the scikit-learn version that wrote it; this format is
+    rebuilt by predict_tfidf_export with any version, e.g. on Kaggle.
+    """
+    for v in vecs:
+        if not (v.sublinear_tf and v.use_idf and v.norm == "l2" and v.strip_accents is None):
+            raise ValueError("export supports sublinear l2 TF-IDF without accent stripping only")
+    arrays = {"coef": model.coef_.astype(np.float32), "intercept": model.intercept_,
+              "classes": np.array(model.classes_).astype(str)}
+    for i, v in enumerate(vecs):
+        terms = np.empty(len(v.vocabulary_), dtype=object)
+        for term, j in v.vocabulary_.items():
+            terms[j] = term
+        arrays[f"terms{i}"] = terms.astype(str)
+        arrays[f"idf{i}"] = v.idf_
+        arrays[f"params{i}"] = np.array(repr({k: getattr(v, k) for k in EXPORT_PARAMS}))
+    np.savez(path, n_vecs=len(vecs), **arrays)
+
+
+def predict_tfidf_export(path, texts):
+    """Class probabilities from an export_tfidf file; returns (probs, classes)."""
+    import ast
+    from sklearn.feature_extraction.text import CountVectorizer
+    z = np.load(path, allow_pickle=False)
+    blocks = []
+    for i in range(int(z["n_vecs"])):
+        params = ast.literal_eval(str(z[f"params{i}"]))
+        cv = CountVectorizer(vocabulary={t: j for j, t in enumerate(z[f"terms{i}"].tolist())}, **params)
+        X = cv.transform(texts).astype(np.float64)
+        X.data = 1 + np.log(X.data)                       # sublinear tf
+        X = X.multiply(z[f"idf{i}"]).tocsr()
+        norms = np.sqrt(np.asarray(X.multiply(X).sum(1)).ravel())
+        blocks.append(sparse.diags(1 / np.maximum(norms, 1e-12)) @ X)  # l2 per block
+    logits = sparse.hstack(blocks).tocsr() @ z["coef"].T.astype(np.float64) + z["intercept"]
+    logits -= logits.max(1, keepdims=True)
+    p = np.exp(logits)
+    return p / p.sum(1, keepdims=True), z["classes"].tolist()
+
+
 def scores_of(model, X):
     return model.predict_proba(X) if hasattr(model, "predict_proba") else model.decision_function(X)
 

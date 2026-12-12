@@ -1,5 +1,5 @@
 # %% [markdown]
-# # Name That LLM: TF-IDF + DeBERTa + Qwen3 LoRA blend (offline inference)
+# # Name That LLM: TF-IDF + LLM LoRA blend (offline inference)
 #
 # Needs two inputs attached:
 # * the `name-that-llm` competition data;
@@ -9,6 +9,8 @@
 #   (full checkpoints, or LoRA adapters + head, applied without peft to a base
 #   loaded once per run; a base too big for one T4 is split across both), `base/` (base weights
 #   for LoRA runs), and `wheels/` (a pinned transformers, used only if Kaggle's copy is older than v5).
+#   A TF-IDF run fitted offline on train plus an external passage pool ships as
+#   `<run>/tfidf.npz` (fit_tfidf_pool.py) and is only applied here.
 #
 # The TF-IDF model is refit on the full train set here; transformer folds are only
 # run for inference. Weights were chosen on prompt-grouped out-of-fold predictions.
@@ -65,6 +67,8 @@ import ensemble as E  # noqa: E402
 import grouping as G  # noqa: E402
 
 cfg = json.loads((MODELS / "blend.json").read_text())
+if os.environ.get("NTL_BLEND"):  # e.g. a CPU-only notebook that runs a subset of the dataset's models
+    cfg = json.loads(os.environ["NTL_BLEND"])
 print("blend:", dict(zip(cfg["runs"], cfg["weights"])), "| OOF balanced accuracy", cfg.get("oof_bal_acc"))
 
 train = pd.read_csv(B.DATA_DIR / "train.csv")
@@ -80,13 +84,28 @@ def lora_base(run_cfg):
     return find_one(f"base/{run_cfg['model'].split('/')[-1]}/config.json").parent
 
 
+def tfidf_export(name):
+    """A run fitted offline (fit_tfidf_pool.py) ships as <name>/tfidf.npz instead of fold models."""
+    hits = sorted(MODELS.glob(f"**/{name}/tfidf.npz"), key=lambda p: len(p.parts))
+    return hits[0] if hits else None
+
+
 probs = {}
-t0 = time.time()
-Xtr, Xte = B.build_features("char+word", train.text, test.text)
-lr = B.make_model("logreg").fit(Xtr, train.model)
-assert list(lr.classes_) == list(classes)
-probs["tfidf"] = lr.predict_proba(Xte)
-print(f"tfidf done ({time.time() - t0:.0f}s)")
+if "tfidf" in cfg["runs"]:  # refit on train here: takes about a minute
+    t0 = time.time()
+    Xtr, Xte = B.build_features("char+word", train.text, test.text)
+    lr = B.make_model("logreg").fit(Xtr, train.model)
+    assert list(lr.classes_) == list(classes)
+    probs["tfidf"] = lr.predict_proba(Xte)
+    print(f"tfidf done ({time.time() - t0:.0f}s)")
+for name in cfg["runs"]:
+    path = tfidf_export(name) if name != "tfidf" else None
+    if path:
+        t0 = time.time()
+        probs[name], export_classes = B.predict_tfidf_export(path, test.text)
+        if export_classes != list(classes):
+            raise ValueError(f"{name}: class order differs from train")
+        print(f"{name} done from {path.name} ({time.time() - t0:.0f}s)")
 
 # %%
 # Interactive run only (test.csv has 3 rows there): also score each LoRA run's fold 0
@@ -108,7 +127,7 @@ if self_check:
     _, va = next(GroupKFold(n_splits=5).split(train, y, train.prompt_id))
 
 for name in cfg["runs"]:
-    if name == "tfidf":
+    if name in probs:
         continue
     run = find_one(f"{name}/classes.json").parent
     if not any(run.glob("fold*/config.json")) and not any(run.glob("fold*/adapter_config.json")):

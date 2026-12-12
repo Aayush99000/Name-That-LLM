@@ -9,6 +9,14 @@ Examples:
     python train_transformer.py --model Qwen/Qwen3-4B-Base --lora --lr 1e-4 --head_lr 1e-4 --epochs 2 --bs 8
     python train_transformer.py --model Qwen/Qwen3-4B-Base --lora ... --pooling mean --crop_min 0.6
     python train_transformer.py --smoke                                         # tiny CPU/GPU check
+    python train_transformer.py --model unsloth/Meta-Llama-3.1-8B --lora ... --only_fold 0 \
+        --extra_train ntl_open_pool.parquet --extra_per_class 2000 --epochs 1 --time_budget_min 50
+
+--extra_train adds external passages (a parquet with text and model columns) to every
+fold's training set; validation stays on the competition's own held-out prompts.
+--time_budget_min makes a long --only_fold run fit short GPU slots: before the budget
+runs out it saves a checkpoint and exits with code 75; rerunning the same command
+resumes from it (same data order, optimizer and schedule).
 
 Outputs (in --out_root/<run_name>/): oof.npy, test_probs.npy, metrics.json,
 classes.json, config.json, and fold*/ model weights if --save_models.
@@ -19,6 +27,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -69,7 +78,33 @@ def parse_args():
     ap.add_argument("--out_root", default=str(DEFAULT_OUT))
     ap.add_argument("--num_workers", type=int, default=2)
     ap.add_argument("--smoke", action="store_true", help="tiny subset, 1 fold, 1 epoch, short seqs")
+    ap.add_argument("--extra_train", help="parquet of external passages (text, model) added to every fold's training set")
+    ap.add_argument("--extra_per_class", type=int, default=-1, help="cap of external passages per model (-1 = all)")
+    ap.add_argument("--time_budget_min", type=float, default=0,
+                    help="with --only_fold: checkpoint and exit (code 75) after this many minutes; rerun to resume")
     return ap.parse_args()
+
+
+CHECKPOINT_EXIT = 75
+
+
+def load_extra(args, classes):
+    """External training passages, capped per class with a fixed seed (same rows on every resume)."""
+    cols = ["text", "model"]
+    pool = pd.read_parquet(args.extra_train)
+    if "flag_near_train_prompt" in pool:  # open-pool rows written from prompts like train's: keep CV honest
+        pool = pool[~pool.flag_near_train_prompt.astype(bool)]
+    pool = pool[cols]
+    unknown = set(pool.model) - set(classes)
+    if unknown:
+        raise ValueError(f"extra_train labels not in train: {sorted(unknown)}")
+    if args.extra_per_class >= 0:
+        pool = pool.sample(frac=1, random_state=args.seed).groupby("model").head(args.extra_per_class)
+    pool = pool.reset_index(drop=True)
+    pool["label"] = pool.model.map({c: i for i, c in enumerate(classes)})
+    print(f"extra_train: {len(pool)} passages, {pool.model.value_counts().min()}-"
+          f"{pool.model.value_counts().max()} per model", flush=True)
+    return pool
 
 
 def seed_everything(seed):
@@ -209,7 +244,37 @@ def predict(model, loader, device, amp_dtype):
     return np.concatenate(out)
 
 
+def save_checkpoint(path, model, opt, sched, scaler, epoch, next_batch, running, history):
+    state = {"trainable": {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad},
+             "opt": opt.state_dict(), "sched": sched.state_dict(), "scaler": scaler.state_dict(),
+             "epoch": epoch, "next_batch": next_batch, "running": running, "history": history,
+             "rng": (random.getstate(), np.random.get_state(), torch.get_rng_state(),
+                     torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)}
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)  # never leave a half-written checkpoint
+
+
+def load_checkpoint(path, model, opt, sched, scaler):
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    if set(ck["trainable"]) != trainable:
+        raise ValueError(f"{path}: trainable parameters differ from this model")
+    model.load_state_dict(ck["trainable"], strict=False)
+    opt.load_state_dict(ck["opt"])
+    sched.load_state_dict(ck["sched"])
+    scaler.load_state_dict(ck["scaler"])
+    py, npy, cpu, cuda = ck["rng"]
+    random.setstate(py)
+    np.random.set_state(npy)
+    torch.set_rng_state(cpu)
+    if cuda is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(cuda)
+    return ck["epoch"], ck["next_batch"], ck["running"], ck["history"]
+
+
 def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device, amp_dtype, out_dir):
+    t_job = time.time()
     seed_everything(args.seed + fold)
     model = load_model(args, n_classes, tok, amp_dtype).to(device)
 
@@ -220,22 +285,36 @@ def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device,
     va_ds = TextDS(va_df.text, va_df.label.to_numpy(), tok, args.max_len)
     te_ds = TextDS(te_df.text, None, tok, args.max_len)
     dl_kw = dict(collate_fn=collate, num_workers=args.num_workers, pin_memory=device.type == "cuda")
-    tr_dl = DataLoader(tr_ds, batch_size=args.bs, shuffle=True, drop_last=True, **dl_kw)
+    n_batches = len(tr_ds) // args.bs  # drop_last
+
+    def epoch_batches(epoch):
+        # Fixed order per (seed, fold, epoch), so a resumed run sees the batches it had not reached.
+        perm = np.random.default_rng([args.seed, fold, epoch]).permutation(len(tr_ds))
+        return [perm[i * args.bs:(i + 1) * args.bs].tolist() for i in range(n_batches)]
+
     va_dl = DataLoader(va_ds, batch_size=args.bs * 2, **dl_kw)
     te_dl = DataLoader(te_ds, batch_size=args.bs * 2, **dl_kw)
 
     opt = torch.optim.AdamW(param_groups(model, args), lr=args.lr)
-    steps = math.ceil(len(tr_dl) / args.grad_accum) * args.epochs
+    steps = math.ceil(n_batches / args.grad_accum) * args.epochs
     sched = get_cosine_schedule_with_warmup(opt, int(args.warmup * steps), steps)
     scaler = torch.amp.GradScaler(enabled=amp_dtype == torch.float16)
     loss_fn = torch.nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
 
-    history = []
-    for epoch in range(args.epochs):
+    ckpt = out_dir / f"ckpt_fold{fold}.pt"
+    start_epoch, start_batch, running, history = 0, 0, 0.0, []
+    if ckpt.exists():
+        start_epoch, start_batch, running, history = load_checkpoint(ckpt, model, opt, sched, scaler)
+        print(f"fold {fold}: resumed at epoch {start_epoch + 1} batch {start_batch}/{n_batches}", flush=True)
+    for epoch in range(start_epoch, args.epochs):
         model.train()
-        t0, running = time.time(), 0.0
+        t0 = time.time()
+        first = start_batch if epoch == start_epoch else 0
+        if epoch != start_epoch:
+            running = 0.0
+        tr_dl = DataLoader(tr_ds, batch_sampler=epoch_batches(epoch)[first:], **dl_kw)
         opt.zero_grad(set_to_none=True)
-        for step, batch in enumerate(tr_dl):
+        for step, batch in enumerate(tr_dl, start=first):
             batch = {k: v.to(device) for k, v in batch.items()}
             labels = batch.pop("labels")
             with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
@@ -254,10 +333,16 @@ def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device,
                 opt.zero_grad(set_to_none=True)
                 sched.step()
             running += loss.item() * args.grad_accum
+            if ((step + 1) % args.grad_accum == 0 and step + 1 < n_batches and args.time_budget_min
+                    and time.time() - t_job > args.time_budget_min * 60):
+                save_checkpoint(ckpt, model, opt, sched, scaler, epoch, step + 1, running, history)
+                print(f"fold {fold}: checkpointed at epoch {epoch + 1} batch {step + 1}/{n_batches} "
+                      f"({(time.time() - t_job) / 60:.0f} min); rerun to resume", flush=True)
+                sys.exit(CHECKPOINT_EXIT)
         va_probs = predict(model, va_dl, device, amp_dtype)
         bal = balanced_accuracy_score(va_df.label, va_probs.argmax(1))
         nll = float(-np.log(va_probs[np.arange(len(va_df)), va_df.label] + 1e-12).mean())
-        history.append({"epoch": epoch + 1, "train_loss": running / len(tr_dl), "val_bal_acc": bal,
+        history.append({"epoch": epoch + 1, "train_loss": running / n_batches, "val_bal_acc": bal,
                         "val_nll": nll, "secs": time.time() - t0})
         print(f"fold {fold} epoch {epoch + 1}: loss {history[-1]['train_loss']:.4f} "
               f"val_bal_acc {bal:.4f} val_nll {nll:.4f} ({history[-1]['secs']:.0f}s)", flush=True)
@@ -269,6 +354,7 @@ def train_fold(args, fold, tr_df, va_df, te_df, tok, collate, n_classes, device,
         # A LoRA model saves only its adapters and head; the base comes from args.model.
         model.to(torch.float16).save_pretrained(out_dir / f"fold{fold}")
         tok.save_pretrained(out_dir / f"fold{fold}")
+    ckpt.unlink(missing_ok=True)
     del model, opt
     torch.cuda.empty_cache()
     return va_probs, te_probs, history
@@ -294,6 +380,10 @@ def main():
     classes = sorted(train.model.unique())
     train["label"] = train.model.map({c: i for i, c in enumerate(classes)})
 
+    if args.time_budget_min and args.only_fold < 0:
+        raise SystemExit("--time_budget_min needs --only_fold (one fold per job)")
+    extra = load_extra(args, classes) if args.extra_train else None
+
     run_name = args.run_name or (args.model.split("/")[-1] + ("-smoke" if args.smoke else ""))
     out_dir = Path(args.out_root) / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -316,6 +406,8 @@ def main():
         if args.smoke:
             tr_df, va_df = tr_df.sample(64, random_state=0), va_df.sample(36, random_state=0)
             va_idx = va_df.index.to_numpy()
+        if extra is not None:
+            tr_df = pd.concat([tr_df[["text", "label"]], extra[["text", "label"]]], ignore_index=True)
         va_p, te_p, hist = train_fold(args, fold, tr_df, va_df, test, tok, collate,
                                       len(classes), device, amp_dtype, out_dir)
         oof[va_idx] = va_p

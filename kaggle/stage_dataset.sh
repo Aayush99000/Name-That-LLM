@@ -24,6 +24,13 @@ cp "$BLEND" "$DS/blend.json"
 
 for run in "$@"; do
     name=$(basename "$run")
+    if [ -f "$run/tfidf.npz" ]; then
+        # TF-IDF fitted offline (fit_tfidf_pool.py): one exported model, no folds.
+        mkdir "$DS/$name"
+        cp -l "$run/tfidf.npz" "$DS/$name/" 2>/dev/null || cp "$run/tfidf.npz" "$DS/$name/"
+        cp "$run/classes.json" "$run/config.json" "$DS/$name/"
+        continue
+    fi
     ls "$run"/fold*/*model.safetensors >/dev/null   # fails loudly if the run has no saved models
     mkdir "$DS/$name"
     cp "$run/classes.json" "$run/config.json" "$run/metrics.json" "$DS/$name/"
@@ -50,7 +57,8 @@ import json, sys
 from pathlib import Path
 ds = Path(sys.argv[1])
 runs = json.loads((ds / "blend.json").read_text())["runs"]
-missing = [r for r in runs if r != "tfidf" and not (ds / r / "fold0").exists()]
+missing = [r for r in runs if r != "tfidf" and not (ds / r / "fold0").exists()
+           and not (ds / r / "tfidf.npz").exists()]
 if missing:
     sys.exit(f"blend.json names runs that were not staged: {missing}")
 print("blend.json components:", runs)

@@ -22,9 +22,10 @@ The models are combined by a weighted average of log-probabilities. Every model 
 | … + Mistral-7B [0.45, 0.15, 0.1, 0.15, 0.15] | 0.483 | 0.473 | 0.479 |
 | TF-IDF + DeBERTa + Qwen3-8B + Mistral-7B + Llama-3.1-8B [0.45, 0.15, 0.15, 0.1, 0.15] | 0.499 | 0.483 | 0.476 |
 | TF-IDF trained on train + open pool, alone (CPU-only notebook) | 0.503 | | 0.461 |
-| **Pool TF-IDF + Qwen3-8B + Mistral-7B + pool-trained Llama-3.1-8B [0.25, 0.15, 0.1, 0.5]** | 0.621 | 0.619 | **0.576** |
+| Pool TF-IDF + Qwen3-8B + Mistral-7B + pool-trained Llama-3.1-8B [0.25, 0.15, 0.1, 0.5] | 0.621 | 0.619 | 0.576 |
+| **… with Llama trained on 5,000 pool passages per model [0.25, 0.15, 0.05, 0.55]** | 0.636 | 0.636 | **0.598** |
 
-OOF scores the blend with weights tuned on all of train, so it is optimistic. Nested CV tunes the weights on four prompt-grouped folds and scores the fifth. Differences under about 0.01 on the public LB are within noise: the Llama blend gained 0.01 in nested CV but not on the LB. Models trained with the pool score about 0.04 lower on the LB than in CV, while train-only blends scored about the same on both: the pool seems to resemble the competition's train set more than its hidden test set.
+OOF scores the blend with weights tuned on all of train, so it is optimistic. Nested CV tunes the weights on four prompt-grouped folds and scores the fifth. Differences under about 0.01 on the public LB are within noise: the Llama blend gained 0.01 in nested CV but not on the LB, while the 5k-pool Llama gained 0.017 in nested CV and 0.022 on the LB. Models trained with the pool score about 0.04 lower on the LB than in CV, while train-only blends scored about the same on both: the pool seems to resemble the competition's train set more than its hidden test set.
 
 Single models (OOF; LoRA models use r=16, lr 1e-4, batch 8, 3 epochs unless noted):
 
@@ -40,11 +41,12 @@ Single models (OOF; LoRA models use r=16, lr 1e-4, batch 8, 3 epochs unless note
 | TF-IDF, train + whole open pool | 0.503 | 1.54 |
 | Qwen3-8B LoRA, train + pool (2,000 per model, 1 epoch) | 0.557 | 1.19 |
 | Llama-3.1-8B LoRA, train + pool (2,000 per model, 1 epoch) | 0.558 | 1.18 |
-| Mistral-7B-v0.3 LoRA, train + pool (2,000 per model, 1 epoch) | **0.565** | 1.18 |
+| Mistral-7B-v0.3 LoRA, train + pool (2,000 per model, 1 epoch) | 0.565 | 1.18 |
+| Llama-3.1-8B LoRA, train + pool (5,000 per model, 1 epoch) | **0.592** | 1.06 |
 
 Different model families make different mistakes: Mistral agrees with Qwen3-8B on only 47% of passages, which is why it helps the blend more than a second Qwen. The 2-epoch Mistral is better calibrated but blends no better than the 3-epoch one.
 
-The pool lifts every model by 0.10–0.15. Trained on the same extra data, the three pool LLMs mostly agree with each other: blending all three scores 0.577 in nested CV, and adding the pool Mistral and Qwen to the best blend gains under 0.01. The train-only Qwen and Mistral add more, because their mistakes differ. For TF-IDF the gain levels off: 3,000 pool passages per model give 0.461 OOF, 10,000 give 0.504, and the whole pool 0.503.
+The pool lifts every model by 0.10–0.15, and more pool data still helps the LLMs: 5,000 passages per model instead of 2,000 raise Llama from 0.558 to 0.592. Trained on the same extra data, the three pool LLMs mostly agree with each other: blending all three scores 0.577 in nested CV, and adding the pool Mistral and Qwen to the best blend gains under 0.01. The train-only Qwen and Mistral add more, because their mistakes differ. For TF-IDF the gain levels off: 3,000 pool passages per model give 0.461 OOF, 10,000 give 0.504, and the whole pool 0.503. Qwen3-4B trained with 2,000 per model on Kaggle's T4s (`kaggle/train_pool.py`, about 5.5 hours per fold) reached 0.518 on four folds and lowered the blend slightly.
 
 Ideas that did not help:
 
@@ -64,6 +66,7 @@ Ideas that did not help:
 | `grouping.py` | Optional prompt clustering and per-prompt label assignment |
 | `logprob_features.py` | Probability features from frozen base LMs (experiment; not in the blend) |
 | `kaggle/submission.py` | Source of the offline Kaggle notebook. `build_notebook.py` turns it into the `.ipynb` |
+| `kaggle/train_pool.py` | Kaggle script kernel that trains a LoRA model on train + the pool, one fold per T4, checkpointing before the 12-hour limit so a follow-up session can resume |
 | `kaggle/stage_dataset.sh`, `kaggle/pack_dataset.py` | Assemble and pre-zip the Kaggle models dataset: code, fold weights, LoRA base weights and `blend.json` |
 | `slurm/` | Batch jobs for training, notebook dry runs and Kaggle CLI uploads |
 | `setup_env.sh`, `download_models.sh` | Cluster environment and HF model cache, both kept on `/scratch` |

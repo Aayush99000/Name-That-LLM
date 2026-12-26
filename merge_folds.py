@@ -23,7 +23,7 @@ from sklearn.metrics import balanced_accuracy_score
 from baseline import DATA_DIR
 
 # Settings that may differ between the fold jobs without changing the model.
-PER_JOB = {"only_fold", "run_name", "grad_ckpt", "num_workers", "out_root"}
+PER_JOB = {"only_fold", "run_name", "grad_ckpt", "num_workers", "out_root", "time_budget_min"}
 
 
 def link_tree(src, dst):

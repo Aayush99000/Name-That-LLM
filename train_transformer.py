@@ -42,7 +42,8 @@ from transformers import (AutoModelForSequenceClassification, AutoTokenizer,
 
 KAGGLE_DIR = Path("/kaggle/input/competitions/name-that-llm")
 REPO_DIR = Path(__file__).resolve().parent
-DATA_DIR = KAGGLE_DIR if KAGGLE_DIR.exists() else REPO_DIR / "data"
+DATA_DIR = (Path(os.environ["NTL_DATA_DIR"]) if os.environ.get("NTL_DATA_DIR")
+            else KAGGLE_DIR if KAGGLE_DIR.exists() else REPO_DIR / "data")
 DEFAULT_OUT = Path(f"/scratch/{os.environ.get('USER', 'user')}/name-that-llm/runs")
 
 
